@@ -570,6 +570,17 @@ def enrich(players: list[dict]) -> list[dict]:
             return (val / mins) if mins else 0.0
         rec = dict(p)
         rec["mpg"] = mpg
+        def per_game(val: float) -> float:
+            return (val / gp) if gp else 0.0
+        rec["pra"] = (p["pts"] or 0) + (p["reb"] or 0) + (p["ast"] or 0)
+        rec["pts_pg"] = per_game(p["pts"])
+        rec["reb_pg"] = per_game(p["reb"])
+        rec["ast_pg"] = per_game(p["ast"])
+        rec["stl_pg"] = per_game(p["stl"])
+        rec["blk_pg"] = per_game(p["blk"])
+        rec["fg3m_pg"] = per_game(p["fg3m"])
+        rec["tov_pg"] = per_game(p["tov"])
+        rec["pra_pg"] = per_game(rec["pra"])
         rec["pts_min"] = per_min(p["pts"])
         rec["reb_min"] = per_min(p["reb"])
         rec["ast_min"] = per_min(p["ast"])
@@ -630,6 +641,15 @@ def slim(p: dict, extra: list[str] | None = None) -> dict:
         "blk",
         "fg3m",
         "tov",
+        "pra",
+        "pts_pg",
+        "reb_pg",
+        "ast_pg",
+        "stl_pg",
+        "blk_pg",
+        "fg3m_pg",
+        "tov_pg",
+        "pra_pg",
         "pts_min",
         "reb_min",
         "ast_min",
@@ -651,6 +671,10 @@ def slim(p: dict, extra: list[str] | None = None) -> dict:
 
 def fmt_num(v: float, digits: int = 1) -> str:
     return f"{v:.{digits}f}"
+
+
+def fmt_int(v) -> str:
+    return str(int(round(float(v or 0))))
 
 
 def fmt_pct(v: float, digits: int = 1) -> str:
@@ -726,6 +750,9 @@ def table_html(table_id: str, default_sort: str, default_dir: str, head: str, ro
 def mvp_row(p: dict, rank: int, use_plus: bool) -> str:
     cells = player_cells(p, rank)
     cells += cell("score", f'{p["score"]:.6f}', fmt_signed(p["score"], 2))
+    cells += cell("pts_pg", f'{p["pts_pg"]:.6f}', fmt_num(p["pts_pg"], 1))
+    cells += cell("reb_pg", f'{p["reb_pg"]:.6f}', fmt_num(p["reb_pg"], 1))
+    cells += cell("ast_pg", f'{p["ast_pg"]:.6f}', fmt_num(p["ast_pg"], 1))
     cells += cell("pts_min", f'{p["pts_min"]:.6f}', fmt_rate(p["pts_min"]))
     cells += cell("reb_min", f'{p["reb_min"]:.6f}', fmt_rate(p["reb_min"]))
     cells += cell("ast_min", f'{p["ast_min"]:.6f}', fmt_rate(p["ast_min"]))
@@ -740,8 +767,17 @@ def mvp_row(p: dict, rank: int, use_plus: bool) -> str:
     return f'<tr data-orig-rank="{rank}">{cells}</tr>'
 
 
-def cat_row(p: dict, rank: int, main_key: str, main_display: str, extras: list[tuple[str, str]]) -> str:
+def cat_row(
+    p: dict,
+    rank: int,
+    main_key: str,
+    main_display: str,
+    extras: list[tuple[str, str]],
+    leading: list[tuple[str, str]] | None = None,
+) -> str:
     cells = player_cells(p, rank)
+    for key, display in leading or []:
+        cells += cell(key, f'{float(p[key]):.6f}', display)
     cells += cell(main_key, f'{p[main_key]:.6f}', main_display)
     for key, display in extras:
         cls = plus_class(p[key]) if key == "plus_min" else ""
@@ -817,11 +853,18 @@ def render_sections(payload: dict) -> str:
                 out.append((k, fmt_signed_rate(p["plus_min"])))
             elif k.endswith("_min"):
                 out.append((k, fmt_rate(p[k])))
+            elif k.endswith("_pg"):
+                out.append((k, fmt_num(p[k], 1)))
+            elif k in {"pts", "reb", "ast", "stl", "blk", "fg3m", "tov", "pra"}:
+                out.append((k, fmt_int(p[k])))
             else:
                 out.append((k, fmt_num(p[k])))
         return out
 
     mvp_head = SHARED_HEAD + th("score", "MVP Score", "number")
+    mvp_head += th("pts_pg", "PPG", "number")
+    mvp_head += th("reb_pg", "RPG", "number")
+    mvp_head += th("ast_pg", "APG", "number")
     mvp_head += th("pts_min", "PTS/min", "number")
     mvp_head += th("reb_min", "REB/min", "number")
     mvp_head += th("ast_min", "AST/min", "number")
@@ -840,9 +883,13 @@ def render_sections(payload: dict) -> str:
             "pts_min",
             "points",
             "Points / minute",
-            "Top 10 qualified players in points per minute.",
+            "Top 10 qualified players in points per minute. Season totals (PTS) and per-game averages (PPG) are shown for context.",
             "PTS/min",
             lambda p: fmt_rate(p["pts_min"]),
+            "pts",
+            "PTS",
+            "pts_pg",
+            "PPG",
             ["pra_min", "ts", "team_wp"],
             {"pra_min": "PRA/min", "ts": "TS%", "team_wp": "Team W%"},
         ),
@@ -850,9 +897,13 @@ def render_sections(payload: dict) -> str:
             "reb_min",
             "rebounds",
             "Rebounds / minute",
-            "Top 10 qualified players in rebounds per minute.",
+            "Top 10 qualified players in rebounds per minute. Season totals (REB) and per-game averages (RPG) are shown for context.",
             "REB/min",
             lambda p: fmt_rate(p["reb_min"]),
+            "reb",
+            "REB",
+            "reb_pg",
+            "RPG",
             ["pra_min", "team_wp"],
             {"pra_min": "PRA/min", "team_wp": "Team W%"},
         ),
@@ -860,9 +911,13 @@ def render_sections(payload: dict) -> str:
             "ast_min",
             "assists",
             "Assists / minute",
-            "Top 10 qualified players in assists per minute.",
+            "Top 10 qualified players in assists per minute. Season totals (AST) and per-game averages (APG) are shown for context.",
             "AST/min",
             lambda p: fmt_rate(p["ast_min"]),
+            "ast",
+            "AST",
+            "ast_pg",
+            "APG",
             ["tov_min", "pra_min", "team_wp"],
             {"tov_min": "TOV/min", "pra_min": "PRA/min", "team_wp": "Team W%"},
         ),
@@ -870,9 +925,13 @@ def render_sections(payload: dict) -> str:
             "stl_min",
             "steals",
             "Steals / minute",
-            "Top 10 qualified players in steals per minute.",
+            "Top 10 qualified players in steals per minute. Season totals (STL) and per-game averages (SPG) are shown for context.",
             "STL/min",
             lambda p: fmt_rate(p["stl_min"]),
+            "stl",
+            "STL",
+            "stl_pg",
+            "SPG",
             ["blk_min", "team_wp"],
             {"blk_min": "BLK/min", "team_wp": "Team W%"},
         ),
@@ -880,9 +939,13 @@ def render_sections(payload: dict) -> str:
             "blk_min",
             "blocks",
             "Blocks / minute",
-            "Top 10 qualified players in blocks per minute.",
+            "Top 10 qualified players in blocks per minute. Season totals (BLK) and per-game averages (BPG) are shown for context.",
             "BLK/min",
             lambda p: fmt_rate(p["blk_min"]),
+            "blk",
+            "BLK",
+            "blk_pg",
+            "BPG",
             ["stl_min", "reb_min", "team_wp"],
             {"stl_min": "STL/min", "reb_min": "REB/min", "team_wp": "Team W%"},
         ),
@@ -890,9 +953,13 @@ def render_sections(payload: dict) -> str:
             "fg3m_min",
             "threes",
             "3-pointers / minute",
-            "Top 10 qualified players in made three-pointers per minute.",
+            "Top 10 qualified players in made three-pointers per minute. Season totals (3PM) and per-game averages (3PG) are shown for context.",
             "3PM/min",
             lambda p: fmt_rate(p["fg3m_min"]),
+            "fg3m",
+            "3PM",
+            "fg3m_pg",
+            "3PG",
             ["pts_min", "ts", "team_wp"],
             {"pts_min": "PTS/min", "ts": "TS%", "team_wp": "Team W%"},
         ),
@@ -900,9 +967,13 @@ def render_sections(payload: dict) -> str:
             "tov_min",
             "turnovers",
             "Turnovers / minute",
-            "The 10 qualified players with the most turnovers per minute. Lower is better in the MVP score; this table is a category leaderboard for volume.",
+            "The 10 qualified players with the most turnovers per minute. Lower is better in the MVP score; this table is a category leaderboard for volume. Season totals (TOV) and per-game averages (TPG) are shown for context.",
             "TOV/min",
             lambda p: fmt_rate(p["tov_min"]),
+            "tov",
+            "TOV",
+            "tov_pg",
+            "TPG",
             ["ast_min", "pts_min", "team_wp"],
             {"ast_min": "AST/min", "pts_min": "PTS/min", "team_wp": "Team W%"},
         ),
@@ -910,9 +981,13 @@ def render_sections(payload: dict) -> str:
             "pra_min",
             "pra",
             "Points + Rebounds + Assists / minute",
-            "Top 10 qualified players in combined points, rebounds, and assists per minute — a simple per-minute production rate.",
+            "Top 10 qualified players in combined points, rebounds, and assists per minute — a simple per-minute production rate. Season totals (PRA) and per-game averages (PRA/G) are shown for context.",
             "PRA/min",
             lambda p: fmt_rate(p["pra_min"]),
+            "pra",
+            "PRA",
+            "pra_pg",
+            "PRA/G",
             ["pts_min", "reb_min", "ast_min", "team_wp"],
             {"pts_min": "PTS/min", "reb_min": "REB/min", "ast_min": "AST/min", "team_wp": "Team W%"},
         ),
@@ -924,20 +999,24 @@ def render_sections(payload: dict) -> str:
 <section class="category" id="mvp">
   <header>
     <h2>MVP Race</h2>
-    <p class="lede">Top 10 by composite MVP Score (weighted z). Click any column header to sort.</p>
+    <p class="lede">Top 10 by composite MVP Score (weighted z). PPG, RPG, and APG are shown for context; the score still uses per-minute rates. Click any column header to sort.</p>
   </header>
   {table_html("table-mvp", "score", "desc", mvp_head, mvp_rows)}
 </section>
 '''
     )
-    for key, anchor, title, lede, main_label, main_fmt, extra_keys, extra_labels in categories:
-        head = SHARED_HEAD + th(key, main_label, "number")
+    for key, anchor, title, lede, main_label, main_fmt, total_key, total_label, pg_key, pg_label, extra_keys, extra_labels in categories:
+        head = SHARED_HEAD
+        head += th(total_key, total_label, "number")
+        head += th(pg_key, pg_label, "number")
+        head += th(key, main_label, "number")
         for ek in extra_keys:
             head += th(ek, extra_labels[ek], "number")
         rows = []
         for p in tables[key]:
             extras = extras_for(p, extra_keys)
-            rows.append(cat_row(p, p["rank"], key, main_fmt(p), extras))
+            leading = extras_for(p, [total_key, pg_key])
+            rows.append(cat_row(p, p["rank"], key, main_fmt(p), extras, leading=leading))
         parts.append(
             f'''
 <section class="category" id="{anchor}">
@@ -987,8 +1066,11 @@ def render_page(payload: dict, css_href: str | None, js_href: str | None, inline
     <p class="leader-team">{escape(leader["team_name"])} · {escape(leader["team"])} · {leader["gp"]} GP, {fmt_num(leader["mpg"])} MPG</p>
     <div class="leader-stats">
       <div class="stat-block"><span class="n">{fmt_signed(leader["score"], 2)}</span><span class="l">MVP Score</span></div>
+      <div class="stat-block"><span class="n">{fmt_num(leader["pts_pg"], 1)}</span><span class="l">PPG</span></div>
       <div class="stat-block"><span class="n">{fmt_rate(leader["pts_min"])}</span><span class="l">PTS / min</span></div>
+      <div class="stat-block"><span class="n">{fmt_num(leader["reb_pg"], 1)}</span><span class="l">RPG</span></div>
       <div class="stat-block"><span class="n">{fmt_rate(leader["reb_min"])}</span><span class="l">REB / min</span></div>
+      <div class="stat-block"><span class="n">{fmt_num(leader["ast_pg"], 1)}</span><span class="l">APG</span></div>
       <div class="stat-block"><span class="n">{fmt_rate(leader["ast_min"])}</span><span class="l">AST / min</span></div>
       <div class="stat-block"><span class="n">{fmt_pct(leader["ts"])}</span><span class="l">TS%</span></div>
       <div class="stat-block"><span class="n">{fmt_pct(leader["team_wp"])}</span><span class="l">Team W%</span></div>
@@ -1054,7 +1136,7 @@ def render_page(payload: dict, css_href: str | None, js_href: str | None, inline
     {sections}
     <section class="caveats" id="notes">
       <h2>Filter, source, and caveats</h2>
-      <p class="note">{escape(filt["description"])} All counting stats on this page are per minute (counting stat ÷ minutes played) unless a column is clearly labeled otherwise (GP, MPG, TS%, team win %).</p>
+      <p class="note">{escape(filt["description"])} Category tables are ranked by per-minute rate (counting stat ÷ minutes played) and also show season totals and per-game averages in their own columns. GP, MPG, TS%, and team win % are labeled as such.</p>
       <ul>
         <li>Data source: {escape(payload["source_label"])}. Numbers are not invented; if the primary source is unavailable the builder falls back to ESPN’s public API.</li>
         <li>As-of date for games: {escape(as_of)} (America/Chicago). Page generated {escape(fetched_label)}.</li>
@@ -1134,6 +1216,48 @@ def as_of_date() -> tuple[str, str]:
 def load_static_assets() -> tuple[str, str]:
     """CSS/JS are embedded so this script is self-contained in the repo."""
     return STYLES_CSS.lstrip("\n"), APP_JS.lstrip("\n")
+
+
+def load_from_cache(cache_dir: Path) -> tuple[list[dict], list[dict], dict]:
+    """Load a previously saved NBA.com Stats API pull (no network)."""
+    cache_dir = Path(cache_dir)
+    players_path = cache_dir / "players_nba.json"
+    teams_path = cache_dir / "teams_nba.json"
+    if not players_path.exists() or not teams_path.exists():
+        raise RuntimeError(f"Cache is missing players_nba.json or teams_nba.json in {cache_dir}")
+    players_payload = json.loads(players_path.read_text(encoding="utf-8"))
+    teams_payload = json.loads(teams_path.read_text(encoding="utf-8"))
+    p_headers, p_rows = nba_result_rows(players_payload)
+    t_headers, t_rows = nba_result_rows(teams_payload)
+    if not p_rows or not t_rows:
+        raise RuntimeError("Cached NBA.com data is empty")
+    meta_file = cache_dir / "meta.json"
+    cache_meta = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.exists() else {}
+    season = cache_meta.get("season") or "2026-27"
+    print(f"Using cached NBA.com data for {season} from {cache_dir} …", flush=True)
+    bundle = {
+        "source": cache_meta.get("source") or "stats.nba.com",
+        "source_label": cache_meta.get("source_label")
+        or "NBA.com Stats API (stats.nba.com leaguedashplayerstats + leaguedashteamstats, Regular Season totals)",
+        "source_url": cache_meta.get("source_url") or "https://www.nba.com/stats",
+        "season": season,
+        "players_headers": p_headers,
+        "players_rows": p_rows,
+        "teams_headers": t_headers,
+        "teams_rows": t_rows,
+        "standings": None,
+    }
+    players, teams = normalize_nba(bundle)
+    meta_src = {
+        "source": bundle["source"],
+        "source_label": bundle["source_label"],
+        "source_url": bundle["source_url"],
+        "season": season,
+        "from_cache": True,
+        "cache_meta": cache_meta,
+    }
+    return players, teams, meta_src
+
 
 def load_season_data(source: str = "auto") -> tuple[list[dict], list[dict], dict]:
     """Fetch live regular-season data. source: auto | nba | espn."""
@@ -1220,10 +1344,18 @@ def main(argv: list[str] | None = None) -> int:
         default="auto",
         help="Stats source (default auto: NBA.com, then ESPN).",
     )
+    parser.add_argument(
+        "--cache",
+        metavar="DIR",
+        help="Load saved NBA.com JSON from DIR (players_nba.json + teams_nba.json) instead of fetching.",
+    )
     args = parser.parse_args(argv)
 
     try:
-        players_raw, teams, src = load_season_data(source=args.source)
+        if args.cache:
+            players_raw, teams, src = load_from_cache(Path(args.cache))
+        else:
+            players_raw, teams, src = load_season_data(source=args.source)
         players = enrich(players_raw)
         min_gp, qualified = choose_min_gp(players)
         if len(qualified) < 10:
@@ -1239,8 +1371,16 @@ def main(argv: list[str] | None = None) -> int:
         if not team_gps:
             team_gps = [p["gp"] for p in players if p["gp"]]
 
-        fetched_at = now_ct()
-        as_of_games, as_of_iso = as_of_date()
+        cache_meta = src.get("cache_meta") or {}
+        if src.get("from_cache") and cache_meta.get("as_of_games") and cache_meta.get("fetched_at"):
+            as_of_games = cache_meta["as_of_games"]
+            as_of_iso = cache_meta.get("as_of_iso") or ""
+            fetched_at = datetime.fromisoformat(cache_meta["fetched_at"])
+            if fetched_at.tzinfo is None:
+                fetched_at = fetched_at.replace(tzinfo=TZ)
+        else:
+            fetched_at = now_ct()
+            as_of_games, as_of_iso = as_of_date()
 
         meta = {
             **src,
@@ -1569,7 +1709,7 @@ table {
 }
 
 #table-mvp {
-  min-width: 1080px;
+  min-width: 1240px;
 }
 
 thead th {
@@ -1718,7 +1858,7 @@ footer p { margin: 0 0 0.6rem; }
 @media (max-width: 600px) {
   .wrap { width: min(var(--max), calc(100% - 20px)); }
   table { font-size: 0.8rem; }
-  #table-mvp { min-width: 980px; }
+  #table-mvp { min-width: 1100px; }
   thead th button, tbody td { padding-left: 0.45rem; padding-right: 0.45rem; }
 }
 """
