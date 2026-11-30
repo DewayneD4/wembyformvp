@@ -12,6 +12,9 @@ script. Never touches CNAME or README. Standard library only.
 from __future__ import annotations
 
 import argparse
+import unicodedata
+import re
+import concurrent.futures
 import json
 import math
 import shutil
@@ -49,19 +52,19 @@ SITE_OUTPUTS = (
     "data/mvp.json",
 )
 
-# Weighted z-score components (sum of signed weights = 1.00).
-# Turnovers are negatively weighted (lower is better).
+# Even weights: each of the 10 components is ±0.10 (turnovers are negative
+# because lower is better). The signed sum is 0.80 because turnovers subtract.
 WEIGHTS = {
-    "pts_min": 0.26,
-    "reb_min": 0.12,
-    "ast_min": 0.14,
-    "stl_min": 0.07,
-    "blk_min": 0.07,
-    "fg3m_min": 0.05,
-    "tov_min": -0.07,
+    "pts_min": 0.10,
+    "reb_min": 0.10,
+    "ast_min": 0.10,
+    "stl_min": 0.10,
+    "blk_min": 0.10,
+    "fg3m_min": 0.10,
+    "tov_min": -0.10,
     "ts": 0.10,
-    "plus_min": 0.06,
-    "team_wp": 0.20,
+    "plus_min": 0.10,
+    "team_wp": 0.10,
 }
 
 WEIGHT_LABELS = {
@@ -155,6 +158,553 @@ def http_get_json(url: str, headers: dict, timeout: int = NBA_TIMEOUT, retries: 
             if attempt < retries - 1:
                 time.sleep(0.8 * (attempt + 1))
     raise RuntimeError(f"GET failed after {retries} tries ({timeout}s timeout): {url} ({last})")
+
+
+# --- plus-minus from box scores (used when the stats API omits it) ---
+
+PLUSMINUS_CACHE = ROOT / "data" / "plusminus_cache.json"
+BOX_TIMEOUT = 12
+BOX_WORKERS = 8
+NAME_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv", "v"})
+
+CDN_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Origin": "https://www.nba.com",
+    "Referer": "https://www.nba.com/game",
+}
+
+
+def fold_name(name: str) -> str:
+    """Lowercase ASCII letters/digits only, accents stripped, suffixes dropped."""
+    s = unicodedata.normalize("NFKD", name or "")
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = s.lower()
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    parts = [p for p in s.split() if p and p not in NAME_SUFFIXES]
+    return " ".join(parts)
+
+
+def _name_key_candidates(name: str, team: str = "") -> list[str]:
+    folded = fold_name(name)
+    if not folded:
+        return []
+    parts = folded.split()
+    team_k = (team or "").strip().lower()
+    keys = [folded]
+    if team_k:
+        keys.append(folded + "|" + team_k)
+    if len(parts) >= 2:
+        last_first = parts[-1] + " " + parts[0]
+        initial_last = parts[0][0] + " " + parts[-1]
+        keys.extend([last_first, initial_last])
+        if team_k:
+            keys.extend(
+                [
+                    last_first + "|" + team_k,
+                    initial_last + "|" + team_k,
+                    parts[-1] + "|" + team_k,
+                ]
+            )
+    # unique, stable order
+    out, seen = [], set()
+    for k in keys:
+        if k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
+
+
+def _as_int_id(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def load_pm_cache(path: Path) -> dict:
+    if not path.exists():
+        return {"season": "", "source": "", "games": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"season": "", "source": "", "games": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("games"), dict):
+        return {"season": "", "source": "", "games": {}}
+    data.setdefault("season", "")
+    data.setdefault("source", "")
+    return data
+
+
+def save_pm_cache(path: Path, cache: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(
+        json.dumps(cache, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+
+
+def _season_yy(season: str) -> str:
+    parts = (season or "").split("-")
+    if len(parts) >= 2 and parts[1]:
+        return parts[1][-2:]
+    if parts and parts[0]:
+        return str(int(parts[0]) + 1)[-2:]
+    return ""
+
+
+def _parse_iso_date(raw: str) -> str:
+    text = (raw or "").strip()
+    if len(text) >= 10 and text[4] == "-" and text[7] == "-":
+        return text[:10]
+    return ""
+
+
+def fetch_nba_cdn_schedule(season: str) -> dict:
+    yy = _season_yy(season)
+    urls = []
+    if yy:
+        urls.append(f"https://cdn.nba.com/static/json/staticData/scheduleLeagueV2_{yy}.json")
+    urls.append("https://cdn.nba.com/static/json/staticData/scheduleLeagueV2.json")
+    last = None
+    for url in urls:
+        try:
+            data, _raw = http_get_json(url, CDN_HEADERS, timeout=20)
+            return data
+        except Exception as exc:
+            last = exc
+    raise RuntimeError(f"NBA CDN schedule failed: {last}")
+
+
+def list_completed_rs_games(schedule: dict, as_of_iso: str) -> list[dict]:
+    league = schedule.get("leagueSchedule") or schedule
+    games = []
+    seen = set()
+    for day in league.get("gameDates") or []:
+        day_date = _parse_iso_date(day.get("gameDate") or "")
+        for g in day.get("games") or []:
+            gid = str(g.get("gameId") or "")
+            if not gid.startswith("002") or gid in seen:
+                continue
+            if int(g.get("gameStatus") or 0) != 3:
+                continue
+            raw = (
+                g.get("gameDateEst")
+                or g.get("gameDateTimeEst")
+                or g.get("gameDateUTC")
+                or day_date
+            )
+            date_iso = _parse_iso_date(str(raw)) or day_date
+            if as_of_iso and date_iso and date_iso > as_of_iso:
+                continue
+            seen.add(gid)
+            games.append({"id": gid, "date": date_iso})
+    return games
+
+
+def extract_nba_box_players(payload: dict) -> list[dict]:
+    out = []
+    game = payload.get("game") or {}
+    for side in ("homeTeam", "awayTeam"):
+        team = game.get(side) or {}
+        tri = team.get("teamTricode") or ""
+        for p in team.get("players") or []:
+            st = p.get("statistics") or {}
+            mins = st.get("minutes") or ""
+            pm = st.get("plusMinusPoints")
+            played = p.get("played")
+            if played is False and not pm:
+                continue
+            empty_min = (not mins) or mins in (
+                "PT00M00.00S",
+                "PT00M00S",
+                "0:00",
+                "00:00",
+            )
+            if empty_min and not pm:
+                continue
+            name = p.get("name") or f"{p.get('firstName', '')} {p.get('familyName', '')}".strip()
+            out.append(
+                {
+                    "id": _as_int_id(p.get("personId")),
+                    "name": name,
+                    "team": tri,
+                    "pm": float(pm or 0),
+                }
+            )
+    return out
+
+
+def extract_espn_box_players(payload: dict) -> list[dict]:
+    out = []
+    box = payload.get("boxscore") or {}
+    for team in box.get("players") or []:
+        team_info = team.get("team") or {}
+        tri = team_info.get("abbreviation") or ""
+        for stat_group in team.get("statistics") or []:
+            names = [str(n).strip() for n in (stat_group.get("names") or [])]
+            keys = [str(n).strip() for n in (stat_group.get("keys") or [])]
+            labels = [str(n).strip() for n in (stat_group.get("labels") or [])]
+            pm_idx = None
+            for idx, label in enumerate(names or keys or labels):
+                if label.replace(" ", "").lower() in {"+/-", "plusminus", "plus-minus"}:
+                    pm_idx = idx
+                    break
+            if pm_idx is None:
+                continue
+            for ath in stat_group.get("athletes") or []:
+                athlete = ath.get("athlete") or ath
+                name = (
+                    athlete.get("displayName")
+                    or athlete.get("shortName")
+                    or ""
+                )
+                stats = ath.get("stats") or []
+                if pm_idx >= len(stats):
+                    continue
+                raw_pm = stats[pm_idx]
+                try:
+                    pm = float(str(raw_pm).replace("+", "") or 0)
+                except ValueError:
+                    continue
+                # skip DNP / empty lines
+                if not name:
+                    continue
+                did_not = (ath.get("didNotPlay") is True) or (str(ath.get("reason") or "").lower() in {"dnp", "did not play"})
+                if did_not and pm == 0:
+                    continue
+                team_abbr = tri
+                if not team_abbr:
+                    team_abbr = (athlete.get("team") or {}).get("abbreviation") or ""
+                out.append(
+                    {
+                        "id": _as_int_id(athlete.get("id")),
+                        "name": name,
+                        "team": team_abbr,
+                        "pm": pm,
+                    }
+                )
+    return out
+
+
+def _sum_pm_from_games(games: dict) -> tuple[dict, dict]:
+    """Return (by_nba_id, unique_name_keys) totals from a games map."""
+    by_id: dict[int, dict] = {}
+    recs: list[dict] = []
+    for _gid, game in games.items():
+        for row in game.get("players") or []:
+            name = row.get("name") or ""
+            team = row.get("team") or ""
+            pm = float(row.get("pm") or 0)
+            pid = _as_int_id(row.get("id"))
+            if pid is not None:
+                slot = by_id.get(pid)
+                if slot is None:
+                    slot = {"id": pid, "name": name, "team": team, "pm": 0.0}
+                    by_id[pid] = slot
+                    recs.append(slot)
+                slot["pm"] += pm
+                if name:
+                    slot["name"] = name
+                if team:
+                    slot["team"] = team
+            else:
+                recs.append({"id": None, "name": name, "team": team, "pm": pm})
+    # Collapse nameless-id-less rows into name+team buckets first
+    # Recs with ids already accumulated. Recs without ids need merging by name.
+    nameless = [r for r in recs if r.get("id") is None]
+    named_no_id: dict[str, dict] = {}
+    for r in nameless:
+        key = fold_name(r["name"]) + "|" + (r.get("team") or "").lower()
+        if not fold_name(r["name"]):
+            continue
+        slot = named_no_id.get(key)
+        if slot is None:
+            named_no_id[key] = {"id": None, "name": r["name"], "team": r.get("team") or "", "pm": r["pm"]}
+        else:
+            slot["pm"] += r["pm"]
+    all_recs = list(by_id.values()) + list(named_no_id.values())
+
+    key_map: dict[str, object] = {}
+    for rec in all_recs:
+        for key in _name_key_candidates(rec["name"], rec.get("team") or ""):
+            if key in key_map and key_map[key] is not rec:
+                key_map[key] = None  # ambiguous
+            else:
+                key_map[key] = rec
+    unique = {k: v for k, v in key_map.items() if v is not None}
+    return by_id, unique
+
+
+def _fetch_nba_box_game(gid: str) -> tuple[str, list[dict]]:
+    url = f"https://cdn.nba.com/static/json/liveData/boxscore/boxscore_{gid}.json"
+    data, _raw = http_get_json(url, CDN_HEADERS, timeout=BOX_TIMEOUT)
+    return gid, extract_nba_box_players(data)
+
+
+def _espn_scoreboard_events(date_iso: str) -> list[dict]:
+    ymd = date_iso.replace("-", "")
+    url = (
+        "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/"
+        f"scoreboard?dates={ymd}"
+    )
+    data, _raw = http_get_json(url, ESPN_HEADERS, timeout=ESPN_TIMEOUT)
+    events = []
+    for ev in data.get("events") or []:
+        eid = str(ev.get("id") or "")
+        if not eid:
+            continue
+        status = ((ev.get("status") or {}).get("type") or {})
+        completed = bool(status.get("completed")) or str(status.get("name") or "").upper() == "STATUS_FINAL"
+        if not completed:
+            continue
+        # Skip all-star / preseason when the season type is present.
+        season_slug = str(((ev.get("season") or {}).get("slug") or ev.get("seasonType") or "")).lower()
+        if "preseason" in season_slug or "allstar" in season_slug or "all-star" in season_slug:
+            continue
+        events.append({"id": eid, "date": date_iso})
+    return events
+
+
+def _fetch_espn_box_game(eid: str) -> tuple[str, list[dict]]:
+    url = (
+        "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/"
+        f"summary?event={eid}"
+    )
+    data, _raw = http_get_json(url, ESPN_HEADERS, timeout=ESPN_TIMEOUT)
+    return f"espn:{eid}", extract_espn_box_players(data)
+
+
+def _fetch_missing_games(
+    missing: list[dict],
+    fetcher,
+    cache: dict,
+    backend: str,
+) -> tuple[int, int]:
+    """Fetch missing games concurrently, write into cache['games']. Returns (ok, fail)."""
+    if not missing:
+        return 0, 0
+    ok = fail = 0
+    total = len(missing)
+    print(f"  Fetching {total} {backend} box scores ({BOX_WORKERS} workers) …", flush=True)
+    done = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=BOX_WORKERS) as pool:
+        futs = {pool.submit(fetcher, g["id"]): g for g in missing}
+        for fut in concurrent.futures.as_completed(futs):
+            game = futs[fut]
+            done += 1
+            try:
+                key, rows = fut.result()
+                cache.setdefault("games", {})[key] = {
+                    "date": game.get("date") or "",
+                    "players": rows,
+                }
+                ok += 1
+            except Exception as exc:
+                fail += 1
+                if fail <= 5:
+                    print(f"    box score {game['id']} failed: {exc}", flush=True)
+            if done % 50 == 0 or done == total:
+                print(f"    {done}/{total} box scores ({ok} ok, {fail} failed)", flush=True)
+            if ok and ok % 25 == 0:
+                cache["source"] = backend
+                save_pm_cache(PLUSMINUS_CACHE, cache)
+    cache["source"] = backend
+    save_pm_cache(PLUSMINUS_CACHE, cache)
+    return ok, fail
+
+
+def ingest_nba_cdn_plus_minus(season: str, as_of_iso: str, cache: dict) -> dict:
+    schedule = fetch_nba_cdn_schedule(season)
+    wanted = list_completed_rs_games(schedule, as_of_iso)
+    if not wanted:
+        raise RuntimeError("NBA CDN schedule listed no completed regular-season games")
+    have = set(cache.get("games") or {})
+    missing = [g for g in wanted if g["id"] not in have]
+    ok, fail = _fetch_missing_games(missing, _fetch_nba_box_game, cache, "nba_cdn")
+    cache["season"] = season
+    cache["source"] = "nba_cdn"
+    save_pm_cache(PLUSMINUS_CACHE, cache)
+    # Only regular-season NBA game IDs through as_of
+    wanted_ids = {g["id"] for g in wanted}
+    games = {gid: rec for gid, rec in (cache.get("games") or {}).items() if gid in wanted_ids}
+    if len(games) < max(1, int(0.8 * len(wanted))):
+        raise RuntimeError(
+            f"NBA CDN box scores incomplete ({len(games)}/{len(wanted)} games, {fail} failed)"
+        )
+    return {
+        "source": "nba_cdn",
+        "label": "cdn.nba.com liveData box scores",
+        "games_wanted": len(wanted),
+        "games_used": len(games),
+        "fetched": ok,
+        "failed": fail,
+        "games": games,
+    }
+
+
+def ingest_espn_plus_minus(season: str, as_of_iso: str, cache: dict) -> dict:
+    if not as_of_iso:
+        as_of_iso = now_ct().date().isoformat()
+    start_year = int(season.split("-")[0])
+    start = datetime(start_year, 10, 1).date()
+    end = datetime.fromisoformat(as_of_iso).date()
+    dates = []
+    cur = start
+    while cur <= end:
+        dates.append(cur.isoformat())
+        cur += timedelta(days=1)
+    print(f"  Scanning ESPN scoreboards for {len(dates)} dates ({start}–{end}) …", flush=True)
+    events = []
+    seen = set()
+    for i, d in enumerate(dates, 1):
+        try:
+            for ev in _espn_scoreboard_events(d):
+                if ev["id"] not in seen:
+                    seen.add(ev["id"])
+                    events.append(ev)
+        except Exception as exc:
+            if i <= 3:
+                print(f"    scoreboard {d} failed: {exc}", flush=True)
+        if i % 15 == 0 or i == len(dates):
+            print(f"    scoredates {i}/{len(dates)}, events={len(events)}", flush=True)
+    if not events:
+        raise RuntimeError("ESPN scoreboard listed no completed games")
+    have = set(cache.get("games") or {})
+    missing = [e for e in events if f"espn:{e['id']}" not in have]
+    ok, fail = _fetch_missing_games(missing, _fetch_espn_box_game, cache, "espn_box")
+    cache["season"] = season
+    cache["source"] = "espn_box"
+    save_pm_cache(PLUSMINUS_CACHE, cache)
+    wanted_ids = {f"espn:{e['id']}" for e in events}
+    games = {gid: rec for gid, rec in (cache.get("games") or {}).items() if gid in wanted_ids}
+    if len(games) < max(1, int(0.8 * len(events))):
+        raise RuntimeError(
+            f"ESPN box scores incomplete ({len(games)}/{len(events)} games, {fail} failed)"
+        )
+    return {
+        "source": "espn_box",
+        "label": "ESPN game summaries (box-score plus-minus)",
+        "games_wanted": len(events),
+        "games_used": len(games),
+        "fetched": ok,
+        "failed": fail,
+        "games": games,
+    }
+
+
+def attach_boxscore_plus_minus(
+    players: list[dict],
+    games: dict,
+    allow_nba_ids: bool,
+) -> dict:
+    by_id, unique_keys = _sum_pm_from_games(games)
+    matched_id = matched_name = unmatched = 0
+    unmatched_names = []
+    for p in players:
+        rec = None
+        how = None
+        if allow_nba_ids:
+            pid = _as_int_id(p.get("id"))
+            if pid is not None and pid in by_id:
+                rec = by_id[pid]
+                how = "id"
+        if rec is None:
+            for key in _name_key_candidates(p.get("name") or "", p.get("team") or ""):
+                if key in unique_keys:
+                    rec = unique_keys[key]
+                    how = "name"
+                    break
+        if rec is not None:
+            p["plus_minus"] = float(rec["pm"])
+            p["has_plus_minus"] = True
+            if how == "id":
+                matched_id += 1
+            else:
+                matched_name += 1
+        else:
+            p["plus_minus"] = 0.0
+            p["has_plus_minus"] = True
+            unmatched += 1
+            if (p.get("min") or 0) >= 100:
+                unmatched_names.append(f"{p.get('name')} ({p.get('team')})")
+    if unmatched_names:
+        preview = ", ".join(unmatched_names[:8])
+        more = f" +{len(unmatched_names) - 8} more" if len(unmatched_names) > 8 else ""
+        print(f"  Unmatched players with 100+ minutes: {preview}{more}", flush=True)
+    return {
+        "matched_id": matched_id,
+        "matched_name": matched_name,
+        "unmatched": unmatched,
+    }
+
+
+def ensure_plus_minus(players: list[dict], src: dict, as_of_iso: str) -> dict:
+    """Attach season plus-minus when the primary stats payload omitted it."""
+    with_pm = [p for p in players if p.get("has_plus_minus")]
+    # Stats API already provided plus-minus for everyone (typical NBA.com path).
+    if with_pm and all(p.get("has_plus_minus") for p in players):
+        src["plus_minus_source"] = "nba_stats"
+        return {"source": "nba_stats", "label": "NBA.com season totals"}
+
+    season = src.get("season") or season_candidates()[0]
+    cache = load_pm_cache(PLUSMINUS_CACHE)
+    # Drop a cache from a different season so IDs never mix.
+    if cache.get("season") and season and cache.get("season") != season:
+        cache = {"season": season, "source": "", "games": {}}
+
+    errors = []
+    result = None
+    try:
+        print("Computing player plus-minus from official box scores (NBA CDN) …", flush=True)
+        result = ingest_nba_cdn_plus_minus(season, as_of_iso, cache)
+    except Exception as exc:
+        errors.append(f"NBA CDN: {exc}")
+        print(f"  NBA CDN plus-minus failed: {exc}", flush=True)
+
+    if result is None:
+        try:
+            print("Computing player plus-minus from ESPN box scores …", flush=True)
+            # Use a cache view that only looks at espn: keys so we don't mix backends.
+            espn_cache = {
+                "season": season,
+                "source": "espn_box",
+                "games": {
+                    k: v
+                    for k, v in (load_pm_cache(PLUSMINUS_CACHE).get("games") or {}).items()
+                    if str(k).startswith("espn:")
+                },
+            }
+            result = ingest_espn_plus_minus(season, as_of_iso, espn_cache)
+        except Exception as exc:
+            errors.append(f"ESPN box: {exc}")
+            print(f"  ESPN plus-minus failed: {exc}", flush=True)
+
+    if result is None:
+        src["plus_minus_source"] = "none"
+        print("  Plus-minus could not be computed; that component will be omitted.", flush=True)
+        if errors:
+            print("  " + " | ".join(errors), flush=True)
+        return {"source": "none", "label": None, "errors": errors}
+
+    allow_ids = result["source"] == "nba_cdn" and src.get("source") == "stats.nba.com"
+    match = attach_boxscore_plus_minus(players, result["games"], allow_nba_ids=allow_ids)
+    src["plus_minus_source"] = result["source"]
+    print(
+        f"  Plus-minus source: {result['label']} — "
+        f"{result['games_used']}/{result['games_wanted']} games "
+        f"({result['fetched']} fetched, {result.get('failed', 0)} failed); "
+        f"matched {match['matched_id']} by id, {match['matched_name']} by name, "
+        f"{match['unmatched']} unmatched (set to 0).",
+        flush=True,
+    )
+    return {**result, **match}
 
 
 def nba_result_rows(payload: dict) -> tuple[list[str], list[list]]:
@@ -880,10 +1430,13 @@ def build_payload(qualified: list[dict], teams: list[dict], meta: dict) -> dict:
             "description": (
                 "Among qualified players, each component is converted to a z-score "
                 "(standard deviations from the qualified-player mean). Those z-scores "
-                "are combined with the weights below. True shooting percentage is "
+                "are combined with even weights of 0.10 each (turnovers are −0.10 "
+                "because lower is better). True shooting percentage is "
                 "PTS / [2 × (FGA + 0.44 × FTA)]. Team win% is the player's current "
-                "team's official regular-season winning percentage. Games played is "
-                "used only for the qualification filter, not the score."
+                "team's official regular-season winning percentage. Player plus-minus "
+                "is the season total from NBA.com when available, otherwise the sum of "
+                "official per-game plus-minus from box scores, then divided by minutes. "
+                "Games played is used only for the qualification filter, not the score."
             ),
             "weights": WEIGHTS if use_plus else {k: v for k, v in WEIGHTS.items() if k != "plus_min"},
             "plus_minus_included": use_plus,
@@ -1204,6 +1757,7 @@ def render_page(payload: dict, css_href: str | None, js_href: str | None, inline
       <p class="note">{escape(filt["description"])} Category tables are ranked by per-minute rate (counting stat ÷ minutes played) and also show season totals and per-game averages in their own columns. GP, MPG, TS%, and team win % are labeled as such.</p>
       <ul>
         <li>Data source: {escape(payload["source_label"])}. Numbers are not invented; if the primary source is unavailable the builder falls back to ESPN’s public API.</li>
+        <li>Player plus-minus uses NBA.com season totals when that API is available. When it is not, the builder sums official plus-minus from each completed regular-season box score (cdn.nba.com, with an ESPN box-score fallback) and caches those games so daily updates only fetch new ones.</li>
         <li>As-of date for games: {escape(as_of)} (America/Chicago). Page generated {escape(fetched_label)}.</li>
         <li>This is an unofficial, transparent box-score model — not the official NBA MVP ballot. It does not include media votes, defense beyond steals/blocks/plus-minus, or a games-played credit in the score.</li>
         <li>Team win % and Team +/− use the player’s current team standing and that team’s average point differential per game. Mid-season trades can therefore assign a new team’s record to earlier production.</li>
@@ -1421,21 +1975,6 @@ def main(argv: list[str] | None = None) -> int:
             players_raw, teams, src = load_from_cache(Path(args.cache))
         else:
             players_raw, teams, src = load_season_data(source=args.source)
-        players = enrich(players_raw)
-        min_gp, qualified = choose_min_gp(players)
-        if len(qualified) < 10:
-            raise RuntimeError(
-                f"Only {len(qualified)} qualified players at {min_gp}+ GP / {MIN_MPG:.0f}+ MPG; "
-                "not enough to fill the top-10 tables. Existing site files were left unchanged."
-            )
-
-        use_plus = all(p.get("has_plus_minus") for p in qualified)
-        score_players(qualified, use_plus_minus=use_plus)
-
-        team_gps = [t["gp"] for t in teams if t.get("gp")]
-        if not team_gps:
-            team_gps = [p["gp"] for p in players if p["gp"]]
-
         cache_meta = src.get("cache_meta") or {}
         if src.get("from_cache") and cache_meta.get("as_of_games") and cache_meta.get("fetched_at"):
             as_of_games = cache_meta["as_of_games"]
@@ -1446,6 +1985,24 @@ def main(argv: list[str] | None = None) -> int:
         else:
             fetched_at = now_ct()
             as_of_games, as_of_iso = as_of_date()
+
+        ensure_plus_minus(players_raw, src, as_of_iso)
+        players = enrich(players_raw)
+        min_gp, qualified = choose_min_gp(players)
+        if len(qualified) < 10:
+            raise RuntimeError(
+                f"Only {len(qualified)} qualified players at {min_gp}+ GP / {MIN_MPG:.0f}+ MPG; "
+                "not enough to fill the top-10 tables. Existing site files were left unchanged."
+            )
+
+        use_plus = src.get("plus_minus_source") not in {None, "none"} and any(
+            p.get("has_plus_minus") for p in qualified
+        )
+        score_players(qualified, use_plus_minus=use_plus)
+
+        team_gps = [t["gp"] for t in teams if t.get("gp")]
+        if not team_gps:
+            team_gps = [p["gp"] for p in players if p["gp"]]
 
         meta = {
             **src,
@@ -1486,6 +2043,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Filter:     {min_gp}+ GP, {MIN_MPG:.0f}+ MPG ({len(qualified)} qualified / {len(players)} in source)")
     print(f"Composite #: {leader['name']} ({leader['team']})  score={leader['score']:+.3f}")
     print(f"            {leader['pts_min']:.3f} PTS/min  {leader['reb_min']:.3f} REB/min  {leader['ast_min']:.3f} AST/min  {leader['blk_min']:.3f} BLK/min")
+    print(f"Plus-minus: {src.get('plus_minus_source') or 'unknown'}  (included={use_plus})")
     print("Wrote:")
     for rel in SITE_OUTPUTS:
         print(f"            {SITE / rel}")
