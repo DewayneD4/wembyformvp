@@ -1838,6 +1838,15 @@ def render_page(payload: dict, css_href: str | None, js_href: str | None, inline
     return f'''<!DOCTYPE html>
 <html lang="en">
 <head>
+  <!-- Google Tag Manager -->
+  <script async src="https://www.googletagmanager.com/gtm.js?id=GTM-5Q7QW5PJ"></script>
+  <script>
+    window.dataLayer = window.dataLayer || [];
+    function gtag(){{dataLayer.push(arguments);}}
+    gtag('js', new Date());
+    dataLayer.push({{'gtm.start': new Date().getTime(), event: 'gtm.js'}});
+  </script>
+  <!-- End Google Tag Manager -->
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>NBA MVP Race · {escape(payload["season_label"])}</title>
