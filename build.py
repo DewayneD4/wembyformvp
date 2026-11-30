@@ -6,7 +6,8 @@ Run from the repository root:
     python3 build.py
 
 Writes index.html, app.js, data.js, styles.css, and data/mvp.json next to this
-script. Never touches CNAME or README. Standard library only.
+script. If data/history.json is present it is embedded in the page and data.js
+but not refetched. Never touches CNAME, README, or data/history.json. Standard library only.
 """
 
 from __future__ import annotations
@@ -1453,6 +1454,87 @@ def build_payload(qualified: list[dict], teams: list[dict], meta: dict) -> dict:
     }
 
 
+def load_history() -> dict | None:
+    """Read data/history.json if the daily (or local) tree has it. Never fetches."""
+    candidates = []
+    for path in (DATA_DIR / "history.json", ROOT / "data" / "history.json"):
+        if path not in candidates:
+            candidates.append(path)
+    for path in candidates:
+        if not path.exists():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if data.get("seasons"):
+            return data
+    return None
+
+
+def history_row(rec: dict) -> str:
+    season = rec["season"]
+    start = season.split("-")[0]
+    match = bool(rec.get("matches_actual"))
+    tr_cls = "is-match" if match else ""
+    cells = cell("season", start, season)
+    cells += cell("name", rec["leader"], rec["leader"], "col-player")
+    cells += cell("team", rec["team"], rec["team"], "col-team")
+    cells += cell("score", f'{rec["score"]:.6f}', fmt_signed(rec["score"], 2))
+    cells += cell("pts_pg", f'{rec["pts_pg"]:.6f}', fmt_num(rec["pts_pg"], 1))
+    cells += cell("reb_pg", f'{rec["reb_pg"]:.6f}', fmt_num(rec["reb_pg"], 1))
+    cells += cell("ast_pg", f'{rec["ast_pg"]:.6f}', fmt_num(rec["ast_pg"], 1))
+    actual_cls = "col-actual is-match-cell" if match else "col-actual"
+    cells += cell("actual_mvp", rec["actual_mvp"], rec["actual_mvp"], actual_cls)
+    return f'<tr class="{tr_cls}" data-match="{str(match).lower()}">{cells}</tr>'
+
+
+def render_history_section(payload: dict) -> str:
+    history = payload.get("history") or {}
+    seasons = history.get("seasons") or []
+    if not seasons:
+        return ""
+    head = (
+        th("season", "Season", "number")
+        + th("name", "Leader", "text", "col-player")
+        + th("team", "Team", "text", "col-team")
+        + th("score", "MVP Score", "number")
+        + th("pts_pg", "PTS", "number")
+        + th("reb_pg", "REB", "number")
+        + th("ast_pg", "AST", "number")
+        + th("actual_mvp", "Actual MVP", "text", "col-actual")
+    )
+    rows = "\n".join(history_row(rec) for rec in seasons)
+    first = history.get("first_season") or seasons[-1]["season"]
+    last = history.get("last_season") or seasons[0]["season"]
+    matches = history.get("matches_actual")
+    if matches is None:
+        matches = sum(1 for rec in seasons if rec.get("matches_actual"))
+    mvp_src = history.get("actual_mvp_source") or "Basketball-Reference"
+    mvp_url = history.get("actual_mvp_source_url") or "https://www.basketball-reference.com/awards/mvp.html"
+    lede = (
+        f"The #1 player in this site's MVP Score for each completed regular season from "
+        f"{first} through {last}, using the same per-minute formula, 12+ GP / 20+ MPG filter, "
+        f"and even weights as the table above. PTS, REB, and AST are per-game averages. "
+        f"'Actual MVP' is the official award winner "
+        f'(<a href="{escape(mvp_url)}">{escape(mvp_src)}</a>). '
+        f"Highlighted rows with a checkmark are the {matches} of {len(seasons)} seasons "
+        f"where the two agree. History starts in {first} because that is the first season "
+        f"with official plus-minus and the other inputs this score uses; earlier seasons "
+        f"are omitted rather than scored with a partial formula."
+    )
+    return (
+        '\n<section class="category" id="history">\n'
+        '  <header>\n'
+        '    <h2>Past MVP Score Leaders</h2>\n'
+        f'    <p class="lede">{lede}</p>\n'
+        '  </header>\n'
+        f'  {table_html("table-history", "season", "desc", head, rows)}\n'
+        '  <p class="history-legend"><span class="swatch">&#10003;</span> Highlighted rows are seasons where this score\'s leader is also the official MVP.</p>\n'
+        '</section>\n'
+    )
+
+
 def render_sections(payload: dict) -> str:
     use_plus = payload["formula"]["plus_minus_included"]
     tables = payload["tables"]
@@ -1648,6 +1730,9 @@ def render_sections(payload: dict) -> str:
 </section>
 '''
     )
+    hist_html = render_history_section(payload)
+    if hist_html:
+        parts.append(hist_html)
     for key, anchor, title, lede, main_label, main_fmt, total_key, total_label, pg_key, pg_label, extra_keys, extra_labels in categories:
         head = SHARED_HEAD
         head += th(total_key, total_label, "number")
@@ -1699,7 +1784,20 @@ def render_page(payload: dict, css_href: str | None, js_href: str | None, inline
             "is omitted from the score."
         )
 
+    history_toc = '<a href="#history">History</a>\n        ' if payload.get("history") else ""
+    hist_caveat = ""
+    if payload.get("history"):
+        hist = payload["history"]
+        hist_caveat = (
+            "<li>Past MVP Score Leaders cover completed regular seasons from "
+            f'{escape(hist.get("first_season", ""))} through {escape(hist.get("last_season", ""))}. '
+            f'{escape(hist.get("notes") or "")} Official MVP winners are from '
+            f'<a href="{escape(hist.get("actual_mvp_source_url") or "https://www.basketball-reference.com/awards/mvp.html")}">'
+            f'{escape(hist.get("actual_mvp_source") or "Basketball-Reference")}</a>.</li>'
+        )
+
     leader_html = ""
+
     if leader:
         leader_html = f'''
 <div class="leader">
@@ -1765,7 +1863,7 @@ def render_page(payload: dict, css_href: str | None, js_href: str | None, inline
     <div class="wrap">
       <div class="toc">
         <a href="#mvp">MVP Race</a>
-        <a href="#points">Points</a>
+        {history_toc}<a href="#points">Points</a>
         <a href="#rebounds">Rebounds</a>
         <a href="#assists">Assists</a>
         <a href="#steals">Steals</a>
@@ -1788,6 +1886,7 @@ def render_page(payload: dict, css_href: str | None, js_href: str | None, inline
         <li>This is an unofficial, transparent box-score model — not the official NBA MVP ballot. It does not include media votes, defense beyond steals/blocks/plus-minus, or a games-played credit in the score.</li>
         <li>Team win % and Team +/− use the player’s current team standing and that team’s average point differential per game. Mid-season trades can therefore assign a new team’s record to earlier production.</li>
         <li>Early-season samples remain noisy even with the {payload['filter']['min_gp']}-game / {MIN_MPG:.0f}-MPG filter. Per-minute rates can still favor slightly lower-minute players inside the qualified set.</li>
+        {hist_caveat}
       </ul>
     </section>
   </main>
@@ -2043,6 +2142,9 @@ def main(argv: list[str] | None = None) -> int:
             "filter_description": filter_description(min_gp, min(team_gps), max(team_gps)),
         }
         payload = build_payload(qualified, teams, meta)
+        history = load_history()
+        if history:
+            payload["history"] = history
         css, js = load_static_assets()
         page = render_page(payload, "styles.css", "app.js", None, None)
         files = {
@@ -2537,10 +2639,46 @@ footer p { margin: 0 0 0.6rem; }
   display: none;
 }
 
+
+#table-history {
+  min-width: 820px;
+}
+
+#table-history tr.is-match td {
+  background: rgba(228, 181, 74, 0.10);
+}
+
+#table-history tr.is-match:nth-child(even) td {
+  background: rgba(228, 181, 74, 0.07);
+}
+
+#table-history tr.is-match:hover td {
+  background: rgba(228, 181, 74, 0.18);
+}
+
+#table-history td.is-match-cell::after {
+  content: " \2713";
+  color: var(--gold);
+  font-weight: 700;
+}
+
+.history-legend {
+  margin: 0.65rem 0 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.history-legend .swatch {
+  color: var(--gold);
+  font-weight: 700;
+  margin-right: 0.2rem;
+}
+
 @media (max-width: 600px) {
   .wrap { width: min(var(--max), calc(100% - 20px)); }
   table { font-size: 0.8rem; }
   #table-mvp { min-width: 1200px; }
+  #table-history { min-width: 720px; }
   thead th button, tbody td { padding-left: 0.45rem; padding-right: 0.45rem; }
 }
 """

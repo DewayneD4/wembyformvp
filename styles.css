@@ -459,9 +459,45 @@ footer p { margin: 0 0 0.6rem; }
   display: none;
 }
 
+
+#table-history {
+  min-width: 820px;
+}
+
+#table-history tr.is-match td {
+  background: rgba(228, 181, 74, 0.10);
+}
+
+#table-history tr.is-match:nth-child(even) td {
+  background: rgba(228, 181, 74, 0.07);
+}
+
+#table-history tr.is-match:hover td {
+  background: rgba(228, 181, 74, 0.18);
+}
+
+#table-history td.is-match-cell::after {
+  content: " \2713";
+  color: var(--gold);
+  font-weight: 700;
+}
+
+.history-legend {
+  margin: 0.65rem 0 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.history-legend .swatch {
+  color: var(--gold);
+  font-weight: 700;
+  margin-right: 0.2rem;
+}
+
 @media (max-width: 600px) {
   .wrap { width: min(var(--max), calc(100% - 20px)); }
   table { font-size: 0.8rem; }
   #table-mvp { min-width: 1200px; }
+  #table-history { min-width: 720px; }
   thead th button, tbody td { padding-left: 0.45rem; padding-right: 0.45rem; }
 }
