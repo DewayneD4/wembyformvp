@@ -40,6 +40,7 @@ TZ = ZoneInfo("America/Chicago")
 DEFAULT_MIN_GP = 12
 MIN_GP = DEFAULT_MIN_GP  # kept as the preferred threshold
 MIN_MPG = 20.0
+MVP_TABLE_N = 100
 NBA_TIMEOUT = 12
 ESPN_TIMEOUT = 15
 MAX_RETRIES = 3
@@ -1341,11 +1342,11 @@ def plus_class(v: float) -> str:
     return ""
 
 
-def table_html(table_id: str, default_sort: str, default_dir: str, head: str, rows: str) -> str:
+def table_html(table_id: str, default_sort: str, default_dir: str, head: str, rows: str, extra_attrs: str = "") -> str:
     return (
         f'<div class="table-wrap">\n'
         f'<table class="sortable" id="{escape(table_id)}" '
-        f'data-default-sort="{escape(default_sort)}" data-default-dir="{escape(default_dir)}">\n'
+        f'data-default-sort="{escape(default_sort)}" data-default-dir="{escape(default_dir)}"{extra_attrs}>\n'
         f"<thead><tr>{head}</tr></thead>\n"
         f"<tbody>\n{rows}\n</tbody>\n"
         f"</table>\n</div>"
@@ -1402,7 +1403,7 @@ def build_payload(qualified: list[dict], teams: list[dict], meta: dict) -> dict:
     for i, p in enumerate(ranked, 1):
         p["mvp_rank"] = i
     tables = {
-        "mvp": [slim(p) | {"rank": p["mvp_rank"]} for p in ranked[:10]],
+        "mvp": [slim(p) | {"rank": p["mvp_rank"]} for p in ranked[:MVP_TABLE_N]],
         "pts_min": [slim(p) | {"rank": i} for i, p in enumerate(top_n(qualified, "pts_min"), 1)],
         "reb_min": [slim(p) | {"rank": i} for i, p in enumerate(top_n(qualified, "reb_min"), 1)],
         "ast_min": [slim(p) | {"rank": i} for i, p in enumerate(top_n(qualified, "ast_min"), 1)],
@@ -1611,14 +1612,39 @@ def render_sections(payload: dict) -> str:
     ]
 
     parts = []
+    mvp_n = len(tables["mvp"])
+    if mvp_n > 10:
+        mvp_lede = (
+            f"Top {mvp_n} by composite MVP Score (weighted z). "
+            "The table shows the first 10 by default; use the button below to see the full list. "
+            "PPG, RPG, and APG are shown for context; the score still uses per-minute rates. "
+            "Click any column header to sort."
+        )
+        mvp_toggle = (
+            f'<div class="table-toggle-wrap">\n'
+            f'    <button type="button" class="table-toggle" data-table="table-mvp" '
+            f'data-collapsed-label="Show top {mvp_n}" data-expanded-label="Show top 10" '
+            f'aria-controls="table-mvp" aria-expanded="false">Show top {mvp_n}</button>\n'
+            f'  </div>'
+        )
+        mvp_table_attrs = ' data-row-limit="10"'
+    else:
+        mvp_lede = (
+            "Top 10 by composite MVP Score (weighted z). PPG, RPG, and APG are shown for context; "
+            "the score still uses per-minute rates. Click any column header to sort."
+        )
+        mvp_toggle = ""
+        mvp_table_attrs = ""
+
     parts.append(
         f'''
 <section class="category" id="mvp">
   <header>
     <h2>MVP Race</h2>
-    <p class="lede">Top 10 by composite MVP Score (weighted z). PPG, RPG, and APG are shown for context; the score still uses per-minute rates. Click any column header to sort.</p>
+    <p class="lede">{mvp_lede}</p>
   </header>
-  {table_html("table-mvp", "score", "desc", mvp_head, mvp_rows)}
+  {table_html("table-mvp", "score", "desc", mvp_head, mvp_rows, extra_attrs=mvp_table_attrs)}
+  {mvp_toggle}
 </section>
 '''
     )
@@ -2478,6 +2504,39 @@ footer p { margin: 0 0 0.6rem; }
 
 .caveats li { margin: 0.3rem 0; }
 
+
+.table-toggle-wrap {
+  display: flex;
+  justify-content: center;
+  margin-top: 0.85rem;
+}
+
+.table-toggle {
+  appearance: none;
+  background: var(--gold-soft);
+  color: var(--gold);
+  border: 1px solid var(--gold-dim);
+  border-radius: 999px;
+  padding: 0.5rem 1.2rem;
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+}
+
+.table-toggle:hover,
+.table-toggle:focus-visible {
+  border-color: var(--gold);
+  background: rgba(228, 181, 74, 0.22);
+  color: var(--text);
+  outline: none;
+}
+
+#table-mvp[data-row-limit="10"]:not([data-expanded]) tbody tr:nth-child(n+11) {
+  display: none;
+}
+
 @media (max-width: 600px) {
   .wrap { width: min(var(--max), calc(100% - 20px)); }
   table { font-size: 0.8rem; }
@@ -2585,9 +2644,35 @@ APP_JS = r"""
     }
   }
 
+  function enhanceToggle(button) {
+    var tableId = button.getAttribute("data-table");
+    var table = document.getElementById(tableId);
+    if (!table) return;
+    var collapsedLabel = button.getAttribute("data-collapsed-label") || "Show top 100";
+    var expandedLabel = button.getAttribute("data-expanded-label") || "Show top 10";
+
+    function sync() {
+      var expanded = table.getAttribute("data-expanded") === "true";
+      button.textContent = expanded ? expandedLabel : collapsedLabel;
+      button.setAttribute("aria-expanded", expanded ? "true" : "false");
+    }
+
+    button.addEventListener("click", function () {
+      if (table.getAttribute("data-expanded") === "true") {
+        table.removeAttribute("data-expanded");
+      } else {
+        table.setAttribute("data-expanded", "true");
+      }
+      sync();
+    });
+    sync();
+  }
+
   function init() {
     var tables = document.querySelectorAll("table.sortable");
     for (var i = 0; i < tables.length; i++) enhanceTable(tables[i]);
+    var toggles = document.querySelectorAll("button.table-toggle");
+    for (var j = 0; j < toggles.length; j++) enhanceToggle(toggles[j]);
   }
 
   if (document.readyState === "loading") {

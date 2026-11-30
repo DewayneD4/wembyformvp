@@ -426,6 +426,39 @@ footer p { margin: 0 0 0.6rem; }
 
 .caveats li { margin: 0.3rem 0; }
 
+
+.table-toggle-wrap {
+  display: flex;
+  justify-content: center;
+  margin-top: 0.85rem;
+}
+
+.table-toggle {
+  appearance: none;
+  background: var(--gold-soft);
+  color: var(--gold);
+  border: 1px solid var(--gold-dim);
+  border-radius: 999px;
+  padding: 0.5rem 1.2rem;
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+}
+
+.table-toggle:hover,
+.table-toggle:focus-visible {
+  border-color: var(--gold);
+  background: rgba(228, 181, 74, 0.22);
+  color: var(--text);
+  outline: none;
+}
+
+#table-mvp[data-row-limit="10"]:not([data-expanded]) tbody tr:nth-child(n+11) {
+  display: none;
+}
+
 @media (max-width: 600px) {
   .wrap { width: min(var(--max), calc(100% - 20px)); }
   table { font-size: 0.8rem; }

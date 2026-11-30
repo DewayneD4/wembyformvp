@@ -96,9 +96,35 @@
     }
   }
 
+  function enhanceToggle(button) {
+    var tableId = button.getAttribute("data-table");
+    var table = document.getElementById(tableId);
+    if (!table) return;
+    var collapsedLabel = button.getAttribute("data-collapsed-label") || "Show top 100";
+    var expandedLabel = button.getAttribute("data-expanded-label") || "Show top 10";
+
+    function sync() {
+      var expanded = table.getAttribute("data-expanded") === "true";
+      button.textContent = expanded ? expandedLabel : collapsedLabel;
+      button.setAttribute("aria-expanded", expanded ? "true" : "false");
+    }
+
+    button.addEventListener("click", function () {
+      if (table.getAttribute("data-expanded") === "true") {
+        table.removeAttribute("data-expanded");
+      } else {
+        table.setAttribute("data-expanded", "true");
+      }
+      sync();
+    });
+    sync();
+  }
+
   function init() {
     var tables = document.querySelectorAll("table.sortable");
     for (var i = 0; i < tables.length; i++) enhanceTable(tables[i]);
+    var toggles = document.querySelectorAll("button.table-toggle");
+    for (var j = 0; j < toggles.length; j++) enhanceToggle(toggles[j]);
   }
 
   if (document.readyState === "loading") {
