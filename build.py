@@ -300,6 +300,9 @@ def normalize_nba(bundle: dict) -> tuple[list[dict], list[dict]]:
             "w": int(_num(row[th["W"]])),
             "l": int(_num(row[th["L"]])),
             "wp": _num(row[th["W_PCT"]]),
+            "diff": (_num(row[th["PLUS_MINUS"]]) / _num(row[th["GP"]]))
+            if _num(row[th["GP"]])
+            else 0.0,
         }
         teams.append(rec)
         team_by_id[rec["team_id"]] = rec
@@ -317,6 +320,8 @@ def normalize_nba(bundle: dict) -> tuple[list[dict], list[dict]]:
                 team_by_id[tid]["wp"] = wp
                 team_by_id[tid]["w"] = int(_num(row[si["WINS"]]))
                 team_by_id[tid]["l"] = int(_num(row[si["LOSSES"]]))
+                if "DiffPointsPG" in si and row[si["DiffPointsPG"]] not in (None, ""):
+                    team_by_id[tid]["diff"] = _num(row[si["DiffPointsPG"]])
 
     players = []
     for row in bundle["players_rows"]:
@@ -350,6 +355,7 @@ def normalize_nba(bundle: dict) -> tuple[list[dict], list[dict]]:
                 "plus_minus": _num(row[ph["PLUS_MINUS"]]),
                 "has_plus_minus": True,
                 "team_wp": team["wp"],
+                "team_diff": team.get("diff", 0.0),
             }
         )
     return players, teams
@@ -454,7 +460,18 @@ def _parse_espn_standings(standings: dict) -> dict[str, dict]:
                     team = e.get("team") or {}
                     abbr = team.get("abbreviation")
                     display = team.get("displayName") or team.get("name") or abbr
-                    rec = {"name": display, "abbr": abbr, "gp": 0, "w": 0, "l": 0, "wp": 0.0}
+                    rec = {
+                        "name": display,
+                        "abbr": abbr,
+                        "gp": 0,
+                        "w": 0,
+                        "l": 0,
+                        "wp": 0.0,
+                        "diff": 0.0,
+                        "pf": None,
+                        "pa": None,
+                    }
+                    avg_diff = None
                     for st in e.get("stats") or []:
                         name = (st.get("name") or "").lower()
                         abbr_s = (st.get("abbreviation") or "").upper()
@@ -465,9 +482,35 @@ def _parse_espn_standings(standings: dict) -> dict[str, dict]:
                             rec["l"] = int(_num(val))
                         elif name in ("winpercent", "winpercentage", "winpct") or abbr_s in ("PCT", "WIN%"):
                             rec["wp"] = _num(val)
-                    rec["gp"] = rec["w"] + rec["l"]
+                        elif name in ("gamesplayed", "games") or abbr_s == "GP":
+                            rec["gp"] = int(_num(val))
+                        elif name in (
+                            "avgpointdifferential",
+                            "pointdifferentialpergame",
+                            "averagescoreddifferential",
+                        ) or abbr_s in ("DIFF", "PD"):
+                            # Prefer an already-averaged differential when ESPN provides one.
+                            if "avg" in name or "pergame" in name:
+                                avg_diff = _num(val)
+                            elif avg_diff is None:
+                                avg_diff = _num(val)
+                        elif name in ("pointsfor", "pointsforavg", "avgpointsfor") or abbr_s in ("PF", "PTS"):
+                            rec["pf"] = _num(val)
+                        elif name in ("pointsagainst", "pointsagainstavg", "avgpointsagainst") or abbr_s in ("PA",):
+                            rec["pa"] = _num(val)
+                    if not rec["gp"]:
+                        rec["gp"] = rec["w"] + rec["l"]
                     if rec["gp"] and not rec["wp"]:
                         rec["wp"] = rec["w"] / rec["gp"]
+                    if avg_diff is not None and abs(avg_diff) < 80:
+                        rec["diff"] = avg_diff
+                    elif rec["pf"] is not None and rec["pa"] is not None:
+                        raw = rec["pf"] - rec["pa"]
+                        # Totals are typically hundreds of points; per-game diffs are small.
+                        if rec["gp"] and abs(raw) > 80:
+                            rec["diff"] = raw / rec["gp"]
+                        else:
+                            rec["diff"] = raw
                     if abbr:
                         teams[abbr] = rec
             for v in node.values():
@@ -492,8 +535,10 @@ def normalize_espn(bundle: dict) -> tuple[list[dict], list[dict]]:
         if rec:
             team_name = rec["name"]
             wp = rec["wp"]
+            team_diff = rec.get("diff", 0.0)
         else:
             wp = 0.0
+            team_diff = 0.0
         gp = int(_espn_stat(entry, "general", "gamesPlayed", index_map))
         mins = _espn_stat(entry, "general", "minutes", index_map)
         players.append(
@@ -517,6 +562,7 @@ def normalize_espn(bundle: dict) -> tuple[list[dict], list[dict]]:
                 "plus_minus": 0.0,
                 "has_plus_minus": False,
                 "team_wp": wp,
+                "team_diff": team_diff,
             }
         )
     teams = list(team_map.values())
@@ -524,7 +570,15 @@ def normalize_espn(bundle: dict) -> tuple[list[dict], list[dict]]:
         # Synthesize from unique player teams — win% will be 0, which is a last resort.
         seen = {}
         for p in players:
-            seen[p["team"]] = {"name": p["team_name"], "abbr": p["team"], "gp": 0, "w": 0, "l": 0, "wp": 0.0}
+            seen[p["team"]] = {
+                "name": p["team_name"],
+                "abbr": p["team"],
+                "gp": 0,
+                "w": 0,
+                "l": 0,
+                "wp": 0.0,
+                "diff": p.get("team_diff", 0.0),
+            }
         teams = list(seen.values())
     return players, teams
 
@@ -661,6 +715,7 @@ def slim(p: dict, extra: list[str] | None = None) -> dict:
         "plus_min",
         "ts",
         "team_wp",
+        "team_diff",
         "score",
         "has_plus_minus",
     ]
@@ -764,6 +819,12 @@ def mvp_row(p: dict, rank: int, use_plus: bool) -> str:
     if use_plus:
         cells += cell("plus_min", f'{p["plus_min"]:.6f}', fmt_signed_rate(p["plus_min"]), plus_class(p["plus_min"]))
     cells += cell("team_wp", f'{p["team_wp"]:.6f}', fmt_pct(p["team_wp"]))
+    cells += cell(
+        "team_diff",
+        f'{p["team_diff"]:.6f}',
+        fmt_signed(p["team_diff"], 1),
+        plus_class(p["team_diff"]),
+    )
     return f'<tr data-orig-rank="{rank}">{cells}</tr>'
 
 
@@ -780,7 +841,7 @@ def cat_row(
         cells += cell(key, f'{float(p[key]):.6f}', display)
     cells += cell(main_key, f'{p[main_key]:.6f}', main_display)
     for key, display in extras:
-        cls = plus_class(p[key]) if key == "plus_min" else ""
+        cls = plus_class(p[key]) if key in {"plus_min", "team_diff"} else ""
         cells += cell(key, f'{p[key]:.6f}', display, cls)
     return f'<tr data-orig-rank="{rank}">{cells}</tr>'
 
@@ -849,6 +910,8 @@ def render_sections(payload: dict) -> str:
                 out.append((k, fmt_pct(p["ts"])))
             elif k == "team_wp":
                 out.append((k, fmt_pct(p["team_wp"])))
+            elif k == "team_diff":
+                out.append((k, fmt_signed(p["team_diff"], 1)))
             elif k == "plus_min":
                 out.append((k, fmt_signed_rate(p["plus_min"])))
             elif k.endswith("_min"):
@@ -876,6 +939,7 @@ def render_sections(payload: dict) -> str:
     if use_plus:
         mvp_head += th("plus_min", "+/−/min", "number")
     mvp_head += th("team_wp", "Team W%", "number")
+    mvp_head += th("team_diff", "Team +/−", "number")
     mvp_rows = "\n".join(mvp_row(p, p["rank"], use_plus) for p in tables["mvp"])
 
     categories = [
@@ -890,8 +954,8 @@ def render_sections(payload: dict) -> str:
             "PTS",
             "pts_pg",
             "PPG",
-            ["pra_min", "ts", "team_wp"],
-            {"pra_min": "PRA/min", "ts": "TS%", "team_wp": "Team W%"},
+            ["pra_min", "ts", "team_wp", "team_diff"],
+            {"pra_min": "PRA/min", "ts": "TS%", "team_wp": "Team W%", "team_diff": "Team +/−"},
         ),
         (
             "reb_min",
@@ -904,8 +968,8 @@ def render_sections(payload: dict) -> str:
             "REB",
             "reb_pg",
             "RPG",
-            ["pra_min", "team_wp"],
-            {"pra_min": "PRA/min", "team_wp": "Team W%"},
+            ["pra_min", "team_wp", "team_diff"],
+            {"pra_min": "PRA/min", "team_wp": "Team W%", "team_diff": "Team +/−"},
         ),
         (
             "ast_min",
@@ -918,8 +982,8 @@ def render_sections(payload: dict) -> str:
             "AST",
             "ast_pg",
             "APG",
-            ["tov_min", "pra_min", "team_wp"],
-            {"tov_min": "TOV/min", "pra_min": "PRA/min", "team_wp": "Team W%"},
+            ["tov_min", "pra_min", "team_wp", "team_diff"],
+            {"tov_min": "TOV/min", "pra_min": "PRA/min", "team_wp": "Team W%", "team_diff": "Team +/−"},
         ),
         (
             "stl_min",
@@ -932,8 +996,8 @@ def render_sections(payload: dict) -> str:
             "STL",
             "stl_pg",
             "SPG",
-            ["blk_min", "team_wp"],
-            {"blk_min": "BLK/min", "team_wp": "Team W%"},
+            ["blk_min", "team_wp", "team_diff"],
+            {"blk_min": "BLK/min", "team_wp": "Team W%", "team_diff": "Team +/−"},
         ),
         (
             "blk_min",
@@ -946,8 +1010,8 @@ def render_sections(payload: dict) -> str:
             "BLK",
             "blk_pg",
             "BPG",
-            ["stl_min", "reb_min", "team_wp"],
-            {"stl_min": "STL/min", "reb_min": "REB/min", "team_wp": "Team W%"},
+            ["stl_min", "reb_min", "team_wp", "team_diff"],
+            {"stl_min": "STL/min", "reb_min": "REB/min", "team_wp": "Team W%", "team_diff": "Team +/−"},
         ),
         (
             "fg3m_min",
@@ -960,8 +1024,8 @@ def render_sections(payload: dict) -> str:
             "3PM",
             "fg3m_pg",
             "3PG",
-            ["pts_min", "ts", "team_wp"],
-            {"pts_min": "PTS/min", "ts": "TS%", "team_wp": "Team W%"},
+            ["pts_min", "ts", "team_wp", "team_diff"],
+            {"pts_min": "PTS/min", "ts": "TS%", "team_wp": "Team W%", "team_diff": "Team +/−"},
         ),
         (
             "tov_min",
@@ -974,8 +1038,8 @@ def render_sections(payload: dict) -> str:
             "TOV",
             "tov_pg",
             "TPG",
-            ["ast_min", "pts_min", "team_wp"],
-            {"ast_min": "AST/min", "pts_min": "PTS/min", "team_wp": "Team W%"},
+            ["ast_min", "pts_min", "team_wp", "team_diff"],
+            {"ast_min": "AST/min", "pts_min": "PTS/min", "team_wp": "Team W%", "team_diff": "Team +/−"},
         ),
         (
             "pra_min",
@@ -988,8 +1052,8 @@ def render_sections(payload: dict) -> str:
             "PRA",
             "pra_pg",
             "PRA/G",
-            ["pts_min", "reb_min", "ast_min", "team_wp"],
-            {"pts_min": "PTS/min", "reb_min": "REB/min", "ast_min": "AST/min", "team_wp": "Team W%"},
+            ["pts_min", "reb_min", "ast_min", "team_wp", "team_diff"],
+            {"pts_min": "PTS/min", "reb_min": "REB/min", "ast_min": "AST/min", "team_wp": "Team W%", "team_diff": "Team +/−"},
         ),
     ]
 
@@ -1074,6 +1138,7 @@ def render_page(payload: dict, css_href: str | None, js_href: str | None, inline
       <div class="stat-block"><span class="n">{fmt_rate(leader["ast_min"])}</span><span class="l">AST / min</span></div>
       <div class="stat-block"><span class="n">{fmt_pct(leader["ts"])}</span><span class="l">TS%</span></div>
       <div class="stat-block"><span class="n">{fmt_pct(leader["team_wp"])}</span><span class="l">Team W%</span></div>
+      <div class="stat-block"><span class="n {plus_class(leader["team_diff"])}">{fmt_signed(leader["team_diff"], 1)}</span><span class="l">Team +/−</span></div>
     </div>
   </div>
   <div class="card formula">
@@ -1141,7 +1206,7 @@ def render_page(payload: dict, css_href: str | None, js_href: str | None, inline
         <li>Data source: {escape(payload["source_label"])}. Numbers are not invented; if the primary source is unavailable the builder falls back to ESPN’s public API.</li>
         <li>As-of date for games: {escape(as_of)} (America/Chicago). Page generated {escape(fetched_label)}.</li>
         <li>This is an unofficial, transparent box-score model — not the official NBA MVP ballot. It does not include media votes, defense beyond steals/blocks/plus-minus, or a games-played credit in the score.</li>
-        <li>Team win % uses the player’s current team standing. Mid-season trades can therefore assign a new team’s record to earlier production.</li>
+        <li>Team win % and Team +/− use the player’s current team standing and that team’s average point differential per game. Mid-season trades can therefore assign a new team’s record to earlier production.</li>
         <li>Early-season samples remain noisy even with the {payload['filter']['min_gp']}-game / {MIN_MPG:.0f}-MPG filter. Per-minute rates can still favor slightly lower-minute players inside the qualified set.</li>
       </ul>
     </section>
@@ -1709,7 +1774,7 @@ table {
 }
 
 #table-mvp {
-  min-width: 1240px;
+  min-width: 1340px;
 }
 
 thead th {
@@ -1858,7 +1923,7 @@ footer p { margin: 0 0 0.6rem; }
 @media (max-width: 600px) {
   .wrap { width: min(var(--max), calc(100% - 20px)); }
   table { font-size: 0.8rem; }
-  #table-mvp { min-width: 1100px; }
+  #table-mvp { min-width: 1200px; }
   thead th button, tbody td { padding-left: 0.45rem; padding-right: 0.45rem; }
 }
 """

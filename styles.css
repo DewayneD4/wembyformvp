@@ -280,7 +280,7 @@ table {
 }
 
 #table-mvp {
-  min-width: 1240px;
+  min-width: 1340px;
 }
 
 thead th {
@@ -429,6 +429,6 @@ footer p { margin: 0 0 0.6rem; }
 @media (max-width: 600px) {
   .wrap { width: min(var(--max), calc(100% - 20px)); }
   table { font-size: 0.8rem; }
-  #table-mvp { min-width: 1100px; }
+  #table-mvp { min-width: 1200px; }
   thead th button, tbody td { padding-left: 0.45rem; padding-right: 0.45rem; }
 }
