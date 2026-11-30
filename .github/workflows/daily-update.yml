@@ -44,6 +44,12 @@ jobs:
           if [ -f data/plusminus_cache.json ]; then
             git add -- data/plusminus_cache.json
           fi
+          # history.json is generated once by build_history.py and only read by
+          # build.py (not refetched daily). Keep it in the commit set so it is
+          # never dropped from the repo if it changes.
+          if [ -f data/history.json ]; then
+            git add -- data/history.json
+          fi
           if git diff --cached --quiet; then
             echo "No stats changes to commit."
           else
@@ -57,6 +63,7 @@ jobs:
           mkdir -p _pages/data
           cp -f index.html app.js data.js styles.css _pages/
           cp -f data/mvp.json _pages/data/
+          if [ -f data/history.json ]; then cp -f data/history.json _pages/data/; fi
           if [ -f CNAME ]; then cp -f CNAME _pages/; fi
           touch _pages/.nojekyll
 
