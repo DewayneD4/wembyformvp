@@ -1,0 +1,77 @@
+name: Daily stats update
+
+on:
+  schedule:
+    # 12:00 UTC daily = 6:00 AM CT during CST (UTC-6), 7:00 AM CT during CDT (UTC-5)
+    - cron: "0 12 * * *"
+  workflow_dispatch:
+
+# Official GitHub docs: commits pushed with GITHUB_TOKEN do NOT trigger a
+# legacy "Deploy from a branch" Pages build. This workflow therefore also
+# deploys with actions/deploy-pages (no extra PAT needed).
+# One-time setup: Settings > Pages > Build and deployment > Source = GitHub Actions.
+# Keep the custom domain (wembyformvp.com) in those same Pages settings.
+
+concurrency:
+  group: daily-stats-update
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Rebuild site from current NBA data
+        run: python3 build.py
+
+      - name: Commit and push if files changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- index.html app.js data.js styles.css data/mvp.json
+          if git diff --cached --quiet; then
+            echo "No stats changes to commit."
+          else
+            DATE=$(TZ=America/Chicago date +%F)
+            git commit -m "Daily stats update ${DATE}"
+            git push
+          fi
+
+      - name: Stage Pages artifact
+        run: |
+          mkdir -p _pages/data
+          cp -f index.html app.js data.js styles.css _pages/
+          cp -f data/mvp.json _pages/data/
+          if [ -f CNAME ]; then cp -f CNAME _pages/; fi
+          touch _pages/.nojekyll
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _pages
+
+  deploy:
+    needs: update
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
