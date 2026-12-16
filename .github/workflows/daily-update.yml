@@ -2,8 +2,12 @@ name: Daily stats update
 
 on:
   schedule:
-    # 12:00 UTC daily = 6:00 AM CT during CST (UTC-6), 7:00 AM CT during CDT (UTC-5)
-    - cron: "0 12 * * *"
+    # Two runs a day, off the top of the hour (GitHub delays or drops many
+    # scheduled runs that start at :00). The second run is a backup.
+    # 09:23 UTC = 3:23 AM CT (CST, UTC-6) / 4:23 AM CT (CDT, UTC-5)
+    # 15:23 UTC = 9:23 AM CT (CST) / 10:23 AM CT (CDT)
+    - cron: "23 9 * * *"
+    - cron: "23 15 * * *"
   workflow_dispatch:
 
 # Official GitHub docs: commits pushed with GITHUB_TOKEN do NOT trigger a
