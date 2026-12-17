@@ -31,6 +31,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -44,6 +46,8 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git reset --mixed origin/main
           git add -- index.html app.js data.js styles.css data/mvp.json
           if [ -f data/plusminus_cache.json ]; then
             git add -- data/plusminus_cache.json
@@ -59,7 +63,7 @@ jobs:
           else
             DATE=$(TZ=America/Chicago date +%F)
             git commit -m "Daily stats update ${DATE}"
-            git push
+            git push origin HEAD:main
           fi
 
       - name: Stage Pages artifact
